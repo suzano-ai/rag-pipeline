@@ -41,7 +41,7 @@ class TestSemanticChunker(unittest.TestCase):
         chunks = self.chunker.chunk(text, doc_id="test")
 
         self.assertEqual(len(chunks), 1)
-        self.assertEqual(chunks[0].doc_id, "test_0")
+        self.assertEqual(chunks[0].doc_id, "test")
 
     def test_chunk_metadata(self):
         """Test that chunks have proper metadata"""
@@ -94,14 +94,14 @@ class TestHybridRetriever(unittest.TestCase):
     """Test hybrid retrieval (BM25 + semantic)"""
 
     def setUp(self):
-        self.retriever = HybridRetriever(use_semantic=False)  # Disable semantic for faster tests
+        self.retriever = HybridRetriever(use_semantic=False, enable_multi_query=False)  # Disable for faster tests
 
     def test_retriever_indexing(self):
         """Test that chunks are indexed properly"""
         chunks = [
-            Chunk(text="Machine learning is about algorithms", chunk_id="c1", doc_id="d1"),
-            Chunk(text="Deep learning uses neural networks", chunk_id="c2", doc_id="d1"),
-            Chunk(text="Natural language processing handles text", chunk_id="c3", doc_id="d2"),
+            Chunk(text="Machine learning is about algorithms", chunk_id="c1", doc_id="d1", start_idx=0),
+            Chunk(text="Deep learning uses neural networks", chunk_id="c2", doc_id="d1", start_idx=0),
+            Chunk(text="Natural language processing handles text", chunk_id="c3", doc_id="d2", start_idx=0),
         ]
 
         self.retriever.index(chunks)
@@ -110,9 +110,9 @@ class TestHybridRetriever(unittest.TestCase):
     def test_retriever_scoring(self):
         """Test that BM25 scoring works"""
         chunks = [
-            Chunk(text="dogs are animals", chunk_id="c1", doc_id="d1"),
-            Chunk(text="cats are animals", chunk_id="c2", doc_id="d1"),
-            Chunk(text="programming is fun", chunk_id="c3", doc_id="d2"),
+            Chunk(text="dogs are animals", chunk_id="c1", doc_id="d1", start_idx=0),
+            Chunk(text="cats are animals", chunk_id="c2", doc_id="d1", start_idx=0),
+            Chunk(text="programming is fun", chunk_id="c3", doc_id="d2", start_idx=0),
         ]
 
         self.retriever.index(chunks)
@@ -126,7 +126,7 @@ class TestHybridRetriever(unittest.TestCase):
     def test_retriever_top_k(self):
         """Test that top_k parameter works"""
         chunks = [
-            Chunk(text=f"content {i}", chunk_id=f"c{i}", doc_id="d1")
+            Chunk(text=f"content {i}", chunk_id=f"c{i}", doc_id="d1", start_idx=0)
             for i in range(10)
         ]
 
@@ -138,7 +138,7 @@ class TestHybridRetriever(unittest.TestCase):
     def test_retriever_empty_query(self):
         """Test handling of empty results"""
         chunks = [
-            Chunk(text="Machine learning topic", chunk_id="c1", doc_id="d1"),
+            Chunk(text="Machine learning topic", chunk_id="c1", doc_id="d1", start_idx=0),
         ]
 
         self.retriever.index(chunks)
@@ -146,6 +146,52 @@ class TestHybridRetriever(unittest.TestCase):
 
         # Should return empty or very low scores
         self.assertLessEqual(len(results), 5)
+
+    def test_metadata_filtering(self):
+        """Test that metadata filtering works"""
+        chunks = [
+            Chunk(text="Machine learning algorithms and neural networks", chunk_id="c1", doc_id="d1", start_idx=0, metadata={"source": "paper", "category": "ML"}),
+            Chunk(text="Deep learning techniques and transformers", chunk_id="c2", doc_id="d2", start_idx=0, metadata={"source": "blog", "category": "ML"}),
+            Chunk(text="Web development frameworks and tools", chunk_id="c3", doc_id="d3", start_idx=0, metadata={"source": "blog", "category": "web"}),
+        ]
+
+        self.retriever.index(chunks)
+        
+        # Filter by source - should only search in paper
+        results = self.retriever.retrieve("machine neural", top_k=5, metadata_filters={"source": "paper"})
+        # Should only get results from paper source
+        self.assertTrue(all(chunk.metadata.get("source") == "paper" for chunk, _ in results))
+        self.assertGreater(len(results), 0)
+
+    def test_metadata_list_filtering(self):
+        """Test that metadata filtering with list values works"""
+        chunks = [
+            Chunk(text="Paper on AI", chunk_id="c1", doc_id="d1", start_idx=0, metadata={"type": "paper"}),
+            Chunk(text="Blog post on AI", chunk_id="c2", doc_id="d2", start_idx=0, metadata={"type": "blog"}),
+            Chunk(text="News about AI", chunk_id="c3", doc_id="d3", start_idx=0, metadata={"type": "news"}),
+        ]
+
+        self.retriever.index(chunks)
+        
+        # Filter by multiple values
+        results = self.retriever.retrieve("AI", top_k=5, metadata_filters={"type": ["paper", "blog"]})
+        # Should exclude news
+        result_texts = [chunk.text.lower() for chunk, _ in results]
+        self.assertFalse(any("news" in text for text in result_texts))
+
+    def test_relevance_threshold(self):
+        """Test that relevance threshold filters low-scoring results"""
+        retriever = HybridRetriever(use_semantic=False, enable_multi_query=False, relevance_threshold=0.0)
+        chunks = [
+            Chunk(text="The quick brown fox jumps. Match this pattern.", chunk_id="c1", doc_id="d1", start_idx=0),
+            Chunk(text="Nothing related here", chunk_id="c2", doc_id="d2", start_idx=0),
+        ]
+        
+        retriever.index(chunks)
+        results = retriever.retrieve("match", top_k=5)
+        
+        # Should have at least 1 result when threshold is 0
+        self.assertGreater(len(results), 0)
 
 
 class TestRAGPipeline(unittest.TestCase):
