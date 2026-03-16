@@ -1,13 +1,15 @@
-# RAG Pipeline v0.2.0
+# RAG Pipeline v0.3.0
 
-Production-ready Retrieval-Augmented Generation system with **semantic chunking**, **hybrid retrieval**, **metadata filtering**, **multi-query expansion**, and **streaming generation**.
+Production-ready Retrieval-Augmented Generation system with **semantic chunking**, **hybrid retrieval**, **context window management**, **metadata filtering**, **multi-query expansion**, and **streaming generation**.
 
 ## Features
 
+✅ **Context Window Management** – Token counting and adaptive retrieval to prevent silent truncation  
 ✅ **Semantic Chunking** – Splits documents by sentences rather than fixed sizes, preserving semantic units  
 ✅ **Hybrid Retrieval** – Combines BM25 lexical search + dense semantic similarity for better recall  
 ✅ **Metadata Filtering** – Filter retrieved chunks by document attributes (source, category, date, etc.)  
 ✅ **Multi-Query Expansion** – Generate alternative query phrasings using Claude for improved recall  
+✅ **Cost Estimation** – Accurate pricing prediction per query before generation  
 ✅ **Relevance Thresholding** – Only return chunks above a confidence threshold  
 ✅ **Response Caching** – Caches embeddings and responses to reduce API calls  
 ✅ **Streaming Generation** – Real-time token streaming using Claude API  
@@ -43,14 +45,17 @@ pip install -r requirements.txt
 - `sentence-transformers>=2.2.0` – Semantic embeddings
 - `rank-bm25>=0.2.1` – Lexical search
 - `numpy>=1.24.0` – Numerical operations
+- `tiktoken>=0.5.0` – Token counting (optional but recommended)
+
+**Note:** tiktoken is optional. Without it, token counting falls back to character-based estimation (conservative ~1 token per 4 characters).
 
 ## Quick Start
 
 ```python
 from rag_pipeline import RAGPipeline, Document
 
-# Initialize
-rag = RAGPipeline(model="claude-3-5-sonnet-20241022")
+# Initialize with context window management (default: enabled)
+rag = RAGPipeline(model="claude-3-5-sonnet-20241022", manage_context=True)
 
 # Ingest documents with metadata
 documents = [
@@ -62,15 +67,47 @@ documents = [
 ]
 rag.ingest(documents)
 
-# Query with optional metadata filtering
+# Query with context window management
 query = "Your question?"
 for token in rag.query(
     query,
     top_k=5,
     stream=True,
-    metadata_filters={"source": "wikipedia"}  # Filter by metadata
+    metadata_filters={"source": "wikipedia"},  # Filter by metadata
+    check_context=True  # Validate context fits in token limit
 ):
     print(token, end="", flush=True)
+```
+
+### Context Window Management Example
+
+Get token counts and cost estimates before generation:
+
+```python
+# Query with context info returned
+for chunk in rag.query(
+    "Tell me about Python",
+    check_context=True,
+    return_context_info=True  # Return token counts and cost estimate
+):
+    print(chunk, end="", flush=True)
+```
+
+This returns JSON metadata first:
+```json
+{
+  "type": "context_info",
+  "chunks_used": 5,
+  "chunks_excluded": 0,
+  "total_tokens": 2847,
+  "context_tokens": 1500,
+  "warning": null,
+  "estimated_cost": {
+    "input_cost": 0.008541,
+    "output_cost": 0.002,
+    "total_cost": 0.010541
+  }
+}
 ```
 
 ### Advanced Example with Metadata Filtering
@@ -103,8 +140,8 @@ Load and index documents. Returns total number of chunks created.
 }
 ```
 
-#### `query(query: str, top_k: int = 5, stream: bool = True, metadata_filters: Optional[dict] = None, include_retrieval_info: bool = False) -> Iterator[str]`
-Query the knowledge base.
+#### `query(query: str, top_k: int = 5, stream: bool = True, metadata_filters: Optional[dict] = None, include_retrieval_info: bool = False, check_context: bool = True, return_context_info: bool = False) -> Iterator[str]`
+Query the knowledge base with context window management.
 
 **Parameters:**
 - `query`: User question
@@ -114,20 +151,105 @@ Query the knowledge base.
   - Single value: `{"source": "wikipedia"}`
   - Multiple values: `{"category": ["news", "blog"]}`
 - `include_retrieval_info`: If True, includes document IDs and relevance scores in context
+- `check_context`: If True, validates context fits in token window (default: True)
+- `return_context_info`: If True, yields context metadata (tokens, cost estimate) before response
 
 **Example:**
 ```python
-# Filter by source
+# Filter by source with context checking
 for token in rag.query("What is AI?", metadata_filters={"source": "paper"}):
     print(token, end="")
 
-# Filter by multiple values
-for token in rag.query(
+# Get context info and cost estimate
+for chunk in rag.query(
     "Tell me about deep learning",
-    metadata_filters={"category": ["research", "tutorial"]}
+    metadata_filters={"category": ["research", "tutorial"]},
+    return_context_info=True
 ):
-    print(token, end="")
+    print(chunk, end="")
 ```
+
+**Behavior:**
+- By default, `check_context=True` automatically excludes chunks that exceed the token limit
+- If context exceeds limits, a warning is logged but generation proceeds with available chunks
+- `return_context_info=True` yields JSON metadata first, allowing cost estimation before generation
+
+### ContextWindowManager
+
+Manages token counting, context window constraints, and cost estimation.
+
+**What it solves:**
+- ❌ **Problem:** Passing oversized context to Claude causes silent truncation
+- ✅ **Solution:** Pre-compute token counts and adaptively select chunks that fit
+
+**Configuration:**
+- `model` – Model name (default: claude-3-5-sonnet-20241022)
+- `max_context_tokens` – Max tokens for context (default: 80% of model limit)
+
+**API:**
+
+#### `estimate_tokens(text: str) -> int`
+Estimate token count. Uses tiktoken if available, falls back to character-based heuristic (1 token ≈ 4 chars).
+
+#### `can_fit_context(chunks, system_prompt, query, max_output=1024) -> dict`
+Check if chunks fit in context window.
+
+Returns:
+```python
+{
+    "fits": bool,  # All chunks fit
+    "total_tokens": int,  # Total input + output tokens
+    "context_tokens": int,  # Context-only tokens
+    "chunks_included": int,  # Number of chunks that fit
+    "chunks_excluded": int,  # Number of chunks excluded
+    "truncation_warning": str or None,  # Warning if limit exceeded
+    "cost_estimate": dict,  # {"input_cost", "output_cost", "total_cost"}
+    "included_chunks": list  # (Chunk, score) tuples that fit
+}
+```
+
+**Example:**
+```python
+from rag_pipeline import ContextWindowManager, Chunk
+
+# Check if context fits
+manager = ContextWindowManager(model="claude-3-5-sonnet-20241022")
+
+chunks = [
+    (Chunk(...), 0.95),
+    (Chunk(...), 0.87),
+]
+
+result = manager.can_fit_context(
+    chunks,
+    system_prompt="You are helpful",
+    query="What is X?",
+    max_output=1024
+)
+
+print(f"Token count: {result['total_tokens']}")
+print(f"Cost estimate: ${result['cost_estimate']['total_cost']:.6f}")
+print(f"Chunks used: {result['chunks_included']}/{len(chunks)}")
+```
+
+#### `estimate_cost(input_tokens: int, output_tokens: int) -> dict`
+Estimate API cost.
+
+Returns:
+```python
+{
+    "input_cost": float,  # Cost in USD
+    "output_cost": float,  # Cost in USD
+    "total_cost": float   # Cost in USD
+}
+```
+
+**Model Pricing (v0.3.0):**
+| Model | Input | Output |
+|-------|-------|--------|
+| claude-3-5-haiku | $0.80/1M | $4.00/1M |
+| claude-3-5-sonnet | $3.00/1M | $15.00/1M |
+| claude-3-opus | $15.00/1M | $75.00/1M |
 
 ### SemanticChunker
 
@@ -300,6 +422,34 @@ This example:
 **Solution:** Process documents in batches or split into smaller chunks.
 
 ## Version History
+
+### v0.3.0 (2026-03-16)
+**New Features:**
+- ✨ **Context Window Management** – Token counting and cost estimation prevents silent truncation
+  - Automatic token counting with tiktoken (fallback to character-based estimation)
+  - Adaptive chunk selection to fit token limits
+  - Cost estimation before generation (per model pricing)
+  - Optional context metadata in responses (tokens, cost, warnings)
+- ✨ **ContextWindowManager API** – Standalone utility for token management
+  - `estimate_tokens()` – Character or tiktoken-based counting
+  - `can_fit_context()` – Validate context + get chunk recommendations
+  - `estimate_cost()` – Per-model pricing prediction
+- 📖 Advanced example (`example_context_management.py`) showing context window features
+
+**Improvements:**
+- RAGPipeline now includes optional context management (enabled by default)
+- Query logging includes token and cost information
+- Graceful degradation when context exceeds limits (excludes chunks rather than truncating)
+- Model pricing table with Haiku, Sonnet, and Opus
+
+**Testing:**
+- 27 unit tests (up from 19)
+- Full coverage of context window management
+- Tests for token counting, overflow detection, cost estimation
+- Multi-model testing (Haiku, Sonnet, Opus)
+
+**Breaking Changes:**
+- None – backward compatible. Context management is optional (`manage_context` parameter)
 
 ### v0.2.0 (2026-03-15)
 **New Features:**

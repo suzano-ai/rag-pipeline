@@ -6,6 +6,7 @@ Features:
 - Hybrid retrieval: BM25 lexical search + dense semantic similarity
 - Streaming generation with token callbacks
 - Caching layer for embeddings & responses
+- Context window management with token counting & adaptive retrieval
 - Comprehensive error handling & logging
 """
 
@@ -13,12 +14,19 @@ import logging
 import hashlib
 import json
 from typing import Iterator, Optional, TypedDict
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field
 from pathlib import Path
 import re
 
 import numpy as np
 from anthropic import Anthropic
+
+# Token counting (approximate)
+try:
+    import tiktoken
+    HAS_TIKTOKEN = True
+except ImportError:
+    HAS_TIKTOKEN = False
 
 # Optional: for semantic chunking
 try:
@@ -398,15 +406,169 @@ Original query: {query}"""
         return results
 
 
-class RAGPipeline:
-    """Complete production RAG system"""
+class ContextWindowManager:
+    """
+    Manages token counting and context window constraints for LLM prompts.
+    
+    Ensures context fits within model's token limit, provides adaptive retrieval,
+    and estimates costs before generation.
+    """
 
-    def __init__(self, model: str = "claude-3-5-sonnet-20241022"):
+    # Model token limits (from Claude API docs)
+    MODEL_LIMITS = {
+        "claude-3-5-sonnet-20241022": 200_000,
+        "claude-3-5-haiku-20241022": 200_000,
+        "claude-3-opus-20250219": 200_000,
+        "claude-3-sonnet-20240229": 200_000,
+        "claude-3-haiku-20240307": 200_000,
+    }
+
+    # Model pricing (input/output tokens in USD per 1M tokens)
+    MODEL_PRICING = {
+        "claude-3-5-sonnet-20241022": {"input": 3.00, "output": 15.00},
+        "claude-3-5-haiku-20241022": {"input": 0.80, "output": 4.00},
+        "claude-3-opus-20250219": {"input": 15.00, "output": 75.00},
+        "claude-3-sonnet-20240229": {"input": 3.00, "output": 15.00},
+        "claude-3-haiku-20240307": {"input": 0.25, "output": 1.25},
+    }
+
+    def __init__(self, model: str = "claude-3-5-sonnet-20241022", max_context_tokens: int = None):
+        """
+        Args:
+            model: Model name (must be in MODEL_LIMITS)
+            max_context_tokens: Max tokens for context (default: 80% of model limit)
+        """
+        self.model = model
+        self.model_limit = self.MODEL_LIMITS.get(model, 200_000)
+        self.max_context_tokens = max_context_tokens or int(self.model_limit * 0.8)
+        self.max_output_tokens = 4096  # Reserve for generation
+
+        # Initialize tokenizer if available
+        self.tokenizer = None
+        if HAS_TIKTOKEN:
+            try:
+                self.tokenizer = tiktoken.encoding_for_model("gpt-4")
+            except Exception as e:
+                logger.warning(f"Failed to initialize tiktoken: {e}. Using character-based estimation.")
+
+    def estimate_tokens(self, text: str) -> int:
+        """
+        Estimate token count for text.
+        Uses tiktoken if available, falls back to character-based heuristic.
+        
+        Heuristic: ~4 characters per token on average (conservative estimate)
+        """
+        if self.tokenizer:
+            try:
+                return len(self.tokenizer.encode(text))
+            except Exception as e:
+                logger.warning(f"Token counting failed: {e}")
+
+        # Fallback: character-based estimate
+        # For English text, ~1 token per 4 characters (conservative)
+        return max(1, len(text) // 4)
+
+    def estimate_cost(self, input_tokens: int, output_tokens: int) -> dict:
+        """
+        Estimate cost for a completion.
+        
+        Returns:
+            {input_cost, output_cost, total_cost} in USD
+        """
+        pricing = self.MODEL_PRICING.get(self.model, {"input": 1.00, "output": 5.00})
+
+        input_cost = (input_tokens / 1_000_000) * pricing["input"]
+        output_cost = (output_tokens / 1_000_000) * pricing["output"]
+        total_cost = input_cost + output_cost
+
+        return {
+            "input_cost": input_cost,
+            "output_cost": output_cost,
+            "total_cost": total_cost,
+        }
+
+    def can_fit_context(
+        self,
+        chunks: list[tuple[Chunk, float]],
+        system_prompt: str,
+        query: str,
+        max_output: int = 1024
+    ) -> dict:
+        """
+        Check if retrieved chunks fit in context window.
+        
+        Args:
+            chunks: List of (Chunk, score) tuples
+            system_prompt: System message
+            query: User query
+            max_output: Expected output token count
+            
+        Returns:
+            {
+                "fits": bool,
+                "total_tokens": int,
+                "context_tokens": int,
+                "chunks_included": int,
+                "chunks_excluded": int,
+                "truncation_warning": str or None,
+                "cost_estimate": dict
+            }
+        """
+        system_tokens = self.estimate_tokens(system_prompt)
+        query_tokens = self.estimate_tokens(query)
+        overhead = 50  # Overhead for prompt structure
+
+        used = system_tokens + query_tokens + overhead + max_output
+
+        included_chunks = []
+        excluded_chunks = []
+        context_tokens = 0
+
+        for chunk, score in chunks:
+            chunk_tokens = self.estimate_tokens(chunk.text)
+            separator_tokens = self.estimate_tokens("\n\n---\n\n")
+
+            if context_tokens + chunk_tokens + separator_tokens <= self.max_context_tokens:
+                included_chunks.append((chunk, score))
+                context_tokens += chunk_tokens + separator_tokens
+            else:
+                excluded_chunks.append((chunk, score))
+
+        total_tokens = used + context_tokens
+
+        fits = total_tokens <= self.model_limit
+        warning = None
+
+        if not fits:
+            pct = (total_tokens / self.model_limit) * 100
+            warning = f"Context exceeds limit by {pct - 100:.1f}%. {len(excluded_chunks)} chunks excluded."
+        elif len(excluded_chunks) > 0:
+            warning = f"Soft limit applied: {len(excluded_chunks)} chunks excluded to stay below {self.max_context_tokens} context tokens."
+
+        cost = self.estimate_cost(total_tokens, max_output)
+
+        return {
+            "fits": fits,
+            "total_tokens": total_tokens,
+            "context_tokens": context_tokens,
+            "chunks_included": len(included_chunks),
+            "chunks_excluded": len(excluded_chunks),
+            "truncation_warning": warning,
+            "cost_estimate": cost,
+            "included_chunks": included_chunks,
+        }
+
+
+class RAGPipeline:
+    """Complete production RAG system with context window management"""
+
+    def __init__(self, model: str = "claude-3-5-sonnet-20241022", manage_context: bool = True):
         self.model = model
         self.client = Anthropic()
         self.chunker = SemanticChunker(target_chunk_size=512)
         self.retriever = HybridRetriever(use_semantic=HAS_SENTENCE_TRANSFORMERS)
         self.response_cache = {}
+        self.context_manager = ContextWindowManager(model) if manage_context else None
 
     def ingest(self, documents: list[Document]) -> int:
         """
@@ -437,21 +599,26 @@ class RAGPipeline:
         top_k: int = 5,
         stream: bool = True,
         metadata_filters: Optional[dict] = None,
-        include_retrieval_info: bool = False
+        include_retrieval_info: bool = False,
+        check_context: bool = True,
+        return_context_info: bool = False
     ) -> Iterator[str]:
         """
-        Query the RAG system with streaming generation.
+        Query the RAG system with streaming generation and context window management.
         
         Args:
             query: User question
-            top_k: Number of chunks to retrieve
+            top_k: Initial number of chunks to retrieve
             stream: Whether to stream tokens as they arrive
             metadata_filters: Optional dict to filter retrieved chunks by metadata
                              e.g., {"source": "wikipedia"}
             include_retrieval_info: If True, include retrieval scores in response
+            check_context: If True, validate context fits in token window
+            return_context_info: If True, yield context metadata before response
             
         Yields:
             Token strings (if stream=True) or full response (if stream=False)
+            If return_context_info=True, first yields a JSON context info object
         """
         # Retrieve relevant chunks
         retrieved = self.retriever.retrieve(
@@ -464,19 +631,53 @@ class RAGPipeline:
             yield "No relevant documents found."
             return
 
+        # Check context window fit
+        system_prompt = """You are a helpful assistant. Answer the user's question based on the provided context.
+If the context doesn't contain relevant information, say so clearly.
+Be concise and factual."""
+
+        context_info = None
+        chunks_to_use = retrieved
+
+        if check_context and self.context_manager:
+            context_info = self.context_manager.can_fit_context(
+                retrieved,
+                system_prompt,
+                query,
+                max_output=1024
+            )
+
+            if context_info["truncation_warning"]:
+                logger.warning(context_info["truncation_warning"])
+
+            # Use only the chunks that fit
+            chunks_to_use = context_info["included_chunks"]
+
+            # Optionally return context info to caller
+            if return_context_info:
+                yield json.dumps({
+                    "type": "context_info",
+                    "chunks_used": context_info["chunks_included"],
+                    "chunks_excluded": context_info["chunks_excluded"],
+                    "total_tokens": context_info["total_tokens"],
+                    "context_tokens": context_info["context_tokens"],
+                    "warning": context_info["truncation_warning"],
+                    "estimated_cost": context_info["cost_estimate"],
+                }) + "\n"
+
+        if not chunks_to_use:
+            yield "Context exceeded token limit. No chunks could fit. Please refine your query."
+            return
+
         # Build context
         context_parts = []
-        for chunk, score in retrieved:
+        for chunk, score in chunks_to_use:
             relevance_marker = f"[Doc: {chunk.doc_id}, Relevance: {score:.2f}]" if include_retrieval_info else f"[Relevance: {score:.2f}]"
             context_parts.append(f"{relevance_marker}\n{chunk.text}")
 
         context = "\n\n---\n\n".join(context_parts)
 
         # Build prompt
-        system_prompt = """You are a helpful assistant. Answer the user's question based on the provided context.
-If the context doesn't contain relevant information, say so clearly.
-Be concise and factual."""
-
         user_message = f"""Context:
 {context}
 

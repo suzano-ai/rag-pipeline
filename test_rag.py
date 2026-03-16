@@ -280,3 +280,116 @@ def run_tests():
 
 if __name__ == "__main__":
     run_tests()
+
+
+class TestContextWindowManager(unittest.TestCase):
+    """Test context window management and token counting"""
+
+    def setUp(self):
+        from rag_pipeline import ContextWindowManager
+        self.manager = ContextWindowManager(model="claude-3-5-haiku-20241022")
+
+    def test_token_estimation(self):
+        """Test token counting (character-based fallback)"""
+        text = "This is a test string for token counting."
+        tokens = self.manager.estimate_tokens(text)
+        
+        # Should be positive
+        self.assertGreater(tokens, 0)
+
+    def test_context_fits(self):
+        """Test that small context fits"""
+        chunks = [
+            (Chunk(text="Short text chunk.", chunk_id="c1", doc_id="d1", start_idx=0), 0.95),
+        ]
+        
+        system_prompt = "You are helpful."
+        query = "What is this?"
+        
+        result = self.manager.can_fit_context(
+            chunks, system_prompt, query, max_output=1024
+        )
+        
+        self.assertTrue(result["fits"])
+        self.assertEqual(result["chunks_included"], 1)
+        self.assertEqual(result["chunks_excluded"], 0)
+
+    def test_context_overflow_detection(self):
+        """Test that overflow is detected"""
+        # Create very large chunks
+        large_text = "word " * 50000  # ~250k characters
+        chunks = [
+            (Chunk(text=large_text, chunk_id=f"c{i}", doc_id="d1", start_idx=0), 0.9)
+            for i in range(5)
+        ]
+        
+        system_prompt = "You are helpful."
+        query = "What is this?"
+        
+        result = self.manager.can_fit_context(
+            chunks, system_prompt, query, max_output=1024
+        )
+        
+        # Should not fit all chunks
+        self.assertLess(result["chunks_included"], len(chunks))
+        # Should include some chunks
+        self.assertGreater(result["chunks_included"], 0)
+
+    def test_cost_estimation(self):
+        """Test cost estimation"""
+        cost = self.manager.estimate_cost(input_tokens=1000, output_tokens=500)
+        
+        self.assertIn("input_cost", cost)
+        self.assertIn("output_cost", cost)
+        self.assertIn("total_cost", cost)
+        self.assertGreater(cost["total_cost"], 0)
+
+    def test_different_models(self):
+        """Test context manager with different models"""
+        from rag_pipeline import ContextWindowManager
+        
+        for model in ["claude-3-5-sonnet-20241022", "claude-3-5-haiku-20241022"]:
+            manager = ContextWindowManager(model=model)
+            self.assertIsNotNone(manager.model_limit)
+            self.assertGreater(manager.max_context_tokens, 0)
+
+    def test_context_info_chunk_fitting(self):
+        """Test that included_chunks are properly bounded"""
+        chunks = [
+            (Chunk(text=f"Content {i} " * 100, chunk_id=f"c{i}", doc_id="d1", start_idx=0), 0.85)
+            for i in range(20)
+        ]
+        
+        system_prompt = "System"
+        query = "Query"
+        
+        result = self.manager.can_fit_context(
+            chunks, system_prompt, query, max_output=1024
+        )
+        
+        # Included chunks should not exceed max_context_tokens
+        included_tokens = self.manager.estimate_tokens(
+            "\n\n---\n\n".join([c.text for c, _ in result["included_chunks"]])
+        )
+        
+        self.assertLess(included_tokens, self.manager.max_context_tokens * 1.1)
+
+
+class TestRAGPipelineWithContext(unittest.TestCase):
+    """Test RAG pipeline with context window management"""
+
+    def setUp(self):
+        self.rag = RAGPipeline(manage_context=True)
+
+    def test_pipeline_with_context_manager(self):
+        """Test that pipeline initializes with context manager"""
+        self.assertIsNotNone(self.rag.context_manager)
+
+    def test_pipeline_context_disabled(self):
+        """Test pipeline without context management"""
+        rag = RAGPipeline(manage_context=False)
+        self.assertIsNone(rag.context_manager)
+
+
+if __name__ == "__main__":
+    run_tests()
